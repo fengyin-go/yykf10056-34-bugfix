@@ -77,3 +77,31 @@ npm run dev
 - 各模块的校验和状态流转位于对应的服务文件中。
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+
+## 灌溉水源匹配与开闸工作台（QT-7 / QT-70 东渠冲突）
+
+田块登记页每行都有「水源匹配」按钮，按**实际选中行的田块 id** 调用
+`GET /api/business/field-water/{field_id}`；后端用
+`app/services/field_link.py::record_belongs_to_field` 做精确田块归属判定
+（显式`田块编号`优先，单号按编号边界匹配，`QT-7` 不会命中 `QT-70`）。
+灌溉工作台（前端路由 `/water-workbench`，导航「灌溉工作台」）的核验单开闸校验
+复用同一份判定，两处不再各写一套包含逻辑。
+
+种子场景：QT-7（id=4）持原排班东渠放水联 `FL-DQ-QT-7-1212` 与核验单
+`YHZ-QT-7-1212`，已领联未开闸；QT-70（id=5）持最新改派申请
+`GAIN-QT-70-1212` 与待生效核验单 `YHZ-QT-70-1212`，两田共用东渠
+`SLOT-DQ-20261212-0800`（2026-12-12 08:00–09:00）一个时段。
+
+工作台接口（`app/routers/water.py`，业务在 `app/services/water.py`）：
+
+| 接口 | 作用 |
+| --- | --- |
+| `GET /api/business/water/state` | 时段、放水联、改派申请、核验单、开闸确认台账 |
+| `POST /api/business/water/gate-open` | 凭核验单确认实际开闸；同时段唯一授权，并发仅一次生效；同 `idempotency_key` 或同核验单重复提交返回同一次确认 |
+| `POST /api/business/water/coupons/{code}/return` | 现场核实未开闸并交回原联，优先级切换给改派田、原核验单作废 |
+| `POST /api/business/water/applications/{code}/retain` | 原联继续给原田放水，改派申请保留 |
+| `POST /api/business/water/reset` | 把演练场景恢复为初始局面 |
+
+不变量：原联一旦真实放水，原田、开闸时刻、实放水量在确认台账中冻结，
+交回/改派接口会拒绝变更；开闸结果原子回写田块记录的`水源待办`
+（多模块 SQLite 事务 + 进程锁，跨进程并发由 `BEGIN IMMEDIATE` 串行化）。

@@ -2,19 +2,31 @@
 
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
 import sqlite3
+from typing import Sequence
 
 from app.seed import SEED_ROWS
+
+
+@dataclass
+class _Transaction:
+    """一次写事务内各模块的内存快照；rows() 在事务期间读到同一份快照。"""
+
+    db: sqlite3.Connection
+    modules: dict[str, list[dict]]
 
 
 class Store:
     def __init__(self):
         self.path = Path(os.environ.get("WORKBENCH_DB", "runtime/workbench.sqlite3"))
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.active = ContextVar("workbench_transaction", default=None)
+        self.active: ContextVar[_Transaction | None] = ContextVar(
+            "workbench_transaction", default=None
+        )
         with closing(self.connect()) as db, db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS modules (name TEXT PRIMARY KEY, records TEXT NOT NULL)"
@@ -35,15 +47,36 @@ class Store:
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             records = self.read(db, module)
-            token = self.active.set((db, module, records))
+            tx = _Transaction(db=db, modules={module: records})
+            token = self.active.set(tx)
             try:
-                yield
-                db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
-                )
+                yield records
+                self._write_records(db, module, records)
             finally:
                 self.active.reset(token)
+
+    @contextmanager
+    def edit_many(self, modules: Sequence[str]):
+        """同一写事务内加载并持久化多个模块快照（开闸确认需要同时改工作台与田块待办）。"""
+        names = tuple(dict.fromkeys(modules))
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            snapshots = {name: self.read(db, name) for name in names}
+            tx = _Transaction(db=db, modules=snapshots)
+            token = self.active.set(tx)
+            try:
+                yield snapshots
+                for name, records in snapshots.items():
+                    self._write_records(db, name, records)
+            finally:
+                self.active.reset(token)
+
+    @staticmethod
+    def _write_records(db, module, records):
+        db.execute(
+            "UPDATE modules SET records=? WHERE name=?",
+            (json.dumps(records, ensure_ascii=False), module),
+        )
 
     @staticmethod
     def read(db, module):
@@ -56,10 +89,11 @@ class Store:
         return sorted(SEED_ROWS)
 
     def rows(self, module):
-        active = self.active.get()
-        if active:
-            db, current, records = active
-            return records if module == current else self.read(db, module)
+        tx = self.active.get()
+        if tx is not None:
+            if module in tx.modules:
+                return tx.modules[module]
+            return self.read(tx.db, module)
         with closing(self.connect()) as db:
             return self.read(db, module)
 

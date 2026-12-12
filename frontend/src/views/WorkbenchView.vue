@@ -60,6 +60,26 @@
             >
               {{ action }}
             </button>
+            <template v-for="link in crossLinks" :key="link.endpoint">
+              <button
+                v-if="link.endpoint === 'field-water'"
+                class="link cross-link"
+                type="button"
+                :data-testid="`row-water-match-${row.id}`"
+                @click="openWaterMatch(row)"
+              >
+                水源匹配
+              </button>
+              <button
+                v-else
+                class="link cross-link"
+                type="button"
+                :data-testid="`cross-row-${link.endpoint}-${row.id}`"
+                @click="fetchCrossData(link, row)"
+              >
+                {{ link.label }}
+              </button>
+            </template>
           </td>
         </tr>
         <tr v-if="!rows.length">
@@ -93,16 +113,27 @@
 
     <div v-if="crossLinks.length" class="cross-module">
       <h3>跨模块联动</h3>
+      <p class="cross-target-hint" data-testid="cross-target-hint">
+        当前查询行：{{ crossTargetLabel }}（每行的联动按钮按该行田块编号传 id，不再固定取首行）
+      </p>
       <div class="cross-grid">
         <article v-for="link in crossLinks" :key="link.label" class="cross-card">
           <h4>{{ link.label }}</h4>
-          <button class="btn small" data-testid="cross-fetch" type="button" @click="fetchCrossData(link.endpoint)">
+          <button class="btn small" data-testid="cross-fetch" type="button" @click="fetchCrossData(link)">
             加载数据
           </button>
         </article>
       </div>
       <pre v-if="crossResult" class="cross-result" data-testid="cross-result">{{ formattedResult }}</pre>
     </div>
+
+    <WaterMatchModal
+      v-if="waterMatchField"
+      :field-id="waterMatchField.id"
+      :field-code="waterMatchField.code"
+      @close="waterMatchField = null"
+      @changed="reload"
+    />
   </section>
 </template>
 
@@ -118,6 +149,7 @@ import {
   CROSS_MODULE_MAP,
 } from '@/api/backend-service'
 import type { EntryRow } from '@/data/types'
+import WaterMatchModal from '@/components/WaterMatchModal.vue'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
@@ -209,25 +241,50 @@ onMounted(reload)
 // ---- 跨模块联动 ----
 import { request } from '@/api/client'
 
-const crossLinks = CROSS_MODULE_MAP[props.moduleKey] || []
+interface CrossLink {
+  label: string
+  endpoint: string
+}
+
+const crossLinks: CrossLink[] = CROSS_MODULE_MAP[props.moduleKey] || []
 const crossResult = ref<Record<string, unknown> | null>(null)
+// 最近一次从具体行触发的联动目标；底部卡片的「加载数据」也按它传行号。
+const activeCrossRow = ref<EntryRow | null>(null)
+// 田块行内「水源匹配」弹窗的当前选中行。
+const waterMatchField = ref<{ id: number; code: string } | null>(null)
 
 const formattedResult = computed(() => {
   if (!crossResult.value) return ''
   return JSON.stringify(crossResult.value, null, 2)
 })
 
-async function fetchCrossData(endpoint: string) {
+const crossTargetLabel = computed(() => {
+  const target = activeCrossRow.value ?? rows.value[0] ?? null
+  if (!target) return '无可用行（默认 id=1）'
+  const code = String(target['田块编号'] ?? '')
+  return `id=${target.id}${code ? ` / ${code}` : ''}`
+})
+
+function openWaterMatch(row: EntryRow) {
+  activeCrossRow.value = row
+  const code = String(row['田块编号'] ?? '')
+  waterMatchField.value = { id: Number(row.id), code }
+}
+
+async function fetchCrossData(link: CrossLink, row?: EntryRow) {
   errorMessage.value = ''
+  // 关键修复：行内按钮把被点击的那一行原样传入；不再固定取 rows[0]。
+  const target = row ?? activeCrossRow.value ?? rows.value[0] ?? null
+  if (target) activeCrossRow.value = target
+  const id = target ? Number(target.id) : 1
   try {
-    const id = rows.value.length > 0 ? String(rows.value[0].id) : '1'
-    let url = `/api/business/${endpoint}`
-    if (!endpoint.includes('dashboard') && !endpoint.includes('freeze') && !endpoint.includes('hold-plan')) {
+    let url = `/api/business/${link.endpoint}`
+    if (!link.endpoint.includes('dashboard') && !link.endpoint.includes('freeze') && !link.endpoint.includes('hold-plan')) {
       url = `${url}/${id}`
     }
     const response = await request(url)
     if (!response.ok) throw new Error('跨模块数据加载失败')
-    crossResult.value = await response.json()
+    crossResult.value = (await response.json()) as Record<string, unknown>
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '跨模块查询失败'
   }

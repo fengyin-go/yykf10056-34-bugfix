@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from app.services.base import BaseModuleService
+from app.services.field_link import filter_records_by_field
 
 
 class FieldService(BaseModuleService):
@@ -34,17 +35,32 @@ class FieldService(BaseModuleService):
         }
 
     def match_water_sources(self, field_id: int) -> dict:
-        """地块 → 灌溉水源匹配：查找服务于该地块的灌溉方案。"""
+        """地块 → 灌溉水源匹配。
+
+        按**实际选中的田块**做精确归属筛选：田块编号判定与灌溉工作台开闸
+        核验共用 ``field_link.record_belongs_to_field`` 同一份规则，
+        杜绝 ``QT-7`` 被子串匹配带到 ``QT-70`` 水单。
+        """
         from app.store import store
+        from app.services.water import water_workbench
+
         field = store.find(self.MODULE, field_id)
         if not field:
             return {"ok": False, "error": f"田块 {field_id} 不存在"}
         field_code = field.get("田块编号", "")
         irrigates = store.rows("irrigate")
-        related = [i for i in irrigates if field_code.casefold() in (i.get("登记编号", "").casefold())]
+        related = filter_records_by_field(irrigates, field_code)
+        brief = water_workbench.field_brief(field_code)
         return {
             "ok": True,
+            "field_id": field_id,
             "field_code": field_code,
+            "field": field,
+            "match_rule": "exact-field-attribution",
             "irrigation_count": len(related),
-            "irrigations": related[:5],
+            # 兼容旧前端/检查方读取的键名。
+            "irrigations": related[:20],
+            "water_orders": related,
+            "water_todo": field.get("水源待办", ""),
+            **brief,
         }
